@@ -1902,29 +1902,64 @@ function openKitchenAt(key){
   const store = r ? r.store : "";
   location.href = "kitchen/" + (store ? "?store="+encodeURIComponent(store) : "");
 }
-/* Tick a whole run off. We set checked + restocked:false and nothing else:
-   the Kitchen merges per item on updatedAt, and its own catch-up pass reads
-   that explicit false as "bought, pantry still owed" and does the restock
-   with its real rules — so none of that logic gets copied over here. */
+/* Tick a whole run off. We flip `checked` and leave a pantryDue flag; the
+   Kitchen sees the flag and does the restock with its own rules, so none of
+   that logic gets copied over here. With the Kitchen's auto restock off there
+   is nothing owed, so no flag. These two return the new list and the ids. */
+const later = i => Math.max(Date.now(), (i.updatedAt||0)+1);
+function shopRunBought(list, key, autoRestock){
+  const ids=[];
+  const next=list.map(i=>{
+    if(!i || i.deleted || i.checked || !i.name) return i;
+    if(String(i.store||"").trim().toLowerCase() !== key) return i;
+    ids.push(i.id);
+    const o=Object.assign({}, i, { checked:true, updatedAt:later(i) });
+    if(autoRestock && !i.restocked) o.pantryDue=true; else delete o.pantryDue;
+    return o;
+  });
+  return { next, ids };
+}
+/* Undo: back on the list. If the Kitchen already stocked the pantry, the flag
+   asks it to take that stock out again. */
+function shopRunUndone(list, undoIds){
+  const ids=[];
+  const next=list.map(i=>{
+    if(!i || i.deleted || !i.checked || !undoIds.includes(i.id)) return i;
+    ids.push(i.id);
+    const o=Object.assign({}, i, { checked:false, updatedAt:later(i) });
+    if(i.restocked) o.pantryDue=true; else delete o.pantryDue;
+    return o;
+  });
+  return { next, ids };
+}
+/* change the Kitchen's shopping list atomically; resolves to the ids changed */
+function editShopping(fn){
+  if(!navigator.onLine) return Promise.reject(new Error("offline"));
+  const ref = db.collection("households").doc(household);
+  return db.runTransaction(tx=>tx.get(ref).then(snap=>{
+    const data = snap.exists ? (snap.data()||{}) : {};
+    const r = fn(Array.isArray(data.shopping) ? data.shopping : [], data.autoRestock!==false);
+    if(r.ids.length) tx.update(ref, { shopping: r.next });
+    return r.ids;
+  }));
+}
+let shopBusy = false;
 function markShopRunBought(key){
   if(!db || !household){ showToast("Needs sync to tick this off"); return; }
-  const ref = db.collection("households").doc(household);
-  const ts = Date.now();
-  db.runTransaction(tx=>tx.get(ref).then(snap=>{
-    if(!snap.exists) return;
-    const data = snap.data()||{};
-    const list = Array.isArray(data.shopping) ? data.shopping : [];
-    let n=0;
-    const next = list.map(i=>{
-      if(!i || i.deleted || i.checked || !i.name) return i;
-      if(String(i.store||"").trim().toLowerCase() !== key) return i;
-      n++;
-      return Object.assign({}, i, { checked:true, restocked:false, updatedAt:ts });
-    });
-    if(!n) return;
-    tx.update(ref, { shopping: next });
-  })).then(()=> showToast("Marked bought in Our Kitchen"))
-    .catch(()=> showToast("Couldn't reach Our Kitchen — try again"));
+  if(shopBusy) return;
+  shopBusy = true;
+  const run = shopRuns().find(r=>r.key===key), name = (run && run.store) || "Shopping list";
+  editShopping((list,auto)=>shopRunBought(list,key,auto)).then(ids=>{
+    if(!ids.length) return;
+    lastDeleted = { shopIds:ids };
+    showToast(name+": "+ids.length+" item"+(ids.length===1?"":"s")+" marked bought", 10000);
+  }).catch(()=> showToast("Couldn't reach Our Kitchen — try again"))
+    .then(()=>{ shopBusy=false; });
+}
+function undoShopRun(ids){
+  editShopping(list=>shopRunUndone(list,ids))
+    .then(()=> showToast("Back on the shopping list"))
+    .catch(()=>{ lastDeleted={ shopIds:ids }; showToast("Couldn't reach Our Kitchen — try Undo again", 10000); });
 }
 
 /* master List — the digital "Household To-Do List": who, then area */
@@ -2341,7 +2376,8 @@ if(HAS_DOM){
 
   /* toast undo */
   document.getElementById("toastUndo").onclick=()=>{
-    if(lastDeleted){
+    if(lastDeleted && lastDeleted.shopIds){ const ids=lastDeleted.shopIds; lastDeleted=null; undoShopRun(ids); }
+    else if(lastDeleted){
       if(lastDeleted.seeded){ const t=items[lastDeleted.id]||lastDeleted.doc; t._gone=false; t.done=false; put(t); }
       else put(lastDeleted.doc);
       lastDeleted=null; render();
@@ -2802,14 +2838,14 @@ if(HAS_DOM){
   }
 }
 
-function showToast(msg){
+function showToast(msg, ms){
   if(!HAS_DOM) return;
   const toast=document.getElementById("toast");
   document.getElementById("toastMsg").textContent=msg;
   document.getElementById("toastUndo").style.display = lastDeleted ? "" : "none";
   toast.classList.add("show");
   clearTimeout(undoTimer);
-  undoTimer=setTimeout(()=>{ toast.classList.remove("show"); lastDeleted=null; },5000);
+  undoTimer=setTimeout(()=>{ toast.classList.remove("show"); lastDeleted=null; },ms||5000);
 }
 
 /* ===================== node self-test (no DOM) ==================== */
@@ -3200,6 +3236,17 @@ if(!HAS_DOM){
         r[1].store==="" && shopRunLabel(r[1])==="Shopping list — 1 item");
       console.log("kitchen: runs are derived, never stored as tasks:",
         !Object.values(items).some(t=>String(t.id).startsWith("shoprun:")) && !masterTodos().some(t=>t.text==="Milk"));
+    })();
+    (function(){
+      const l=kitchen.shopping, b=shopRunBought(l,"costco",true), off=shopRunBought(l,"costco",false);
+      console.log("kitchen: ticking a store marks only that store, pantry owed:",
+        b.ids.join()==="s1,s2" && b.next[0].checked && b.next[0].pantryDue===true && !b.next[2].checked);
+      console.log("kitchen: auto restock off leaves nothing owed:", off.ids.length===2 && !off.next.some(i=>i.pantryDue));
+      const u=shopRunUndone(b.next,b.ids);
+      console.log("kitchen: undo before the pantry was stocked owes nothing:",
+        u.ids.length===2 && !u.next[0].checked && !u.next.some(i=>i.pantryDue) && u.next[3].checked);
+      const stocked=b.next.map(i=>i.pantryDue?Object.assign({},i,{restocked:true,pantryDue:undefined}):i);
+      console.log("kitchen: undo after stocking asks for it back:", shopRunUndone(stocked,b.ids).next[0].pantryDue===true);
     })();
     kitchen=null;
     console.log("kitchen: no kitchen, no rows:", shopRuns().length===0);

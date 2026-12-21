@@ -1606,6 +1606,17 @@ const DB = {
       try{ this._set(this.ref, clean(local)); }catch(_){ saveLocal(local); }
     }
   },
+  // Run `fn` with `state` swapped for the server's current copy and write the
+  // result back atomically. `fn` returns how many things it changed.
+  async update(fn){
+    await this._tx(this._db, async tx=>{
+      const snap=await tx.get(this.ref);
+      if(!snap.exists()) return;
+      const mine=state; let fresh, n;
+      try{ state=fresh=normalize(snap.data()); n=fn(); } finally{ state=mine; }
+      if(n) tx.set(this.ref, clean(fresh));
+    });
+  },
   // Replace everything (used by "restore backup"); bypasses the per-item merge.
   async overwrite(s){
     if(this.mode==='cloud'){
@@ -1647,13 +1658,14 @@ function commit(){
 function applyRemote(data){
   state = normalize(data);
   const seeded=seedExpiry();            // stamp use-by dates on tracked veg
-  const restocked=sweepRestock();       // finish any shop ticked off from Our Week — before the low-stock sweeps read the pantry
-  const added=sweepAutoList()+sweepPredict();   // catch items below the line / predicted to run out
+  const due=pantryOwed(state);          // a shop ticked off from Our Week still has to land in the pantry
+  const added=due?0:sweepAutoList()+sweepPredict();   // catch items below the line / predicted to run out (once the pantry is settled)
   renderActive();
   refreshStoreSelects();
   autofillPickers();
   updateBadges();
-  if(added||seeded||restocked) DB.save(state);
+  if(added||seeded) DB.save(state);
+  if(due) settlePantry();
   if(firstLoad && DB.mode==='cloud') DB.watchInbox(handleInboxItem);  // start draining the Siri inbox
   firstLoad=false;
   runReminders();                       // surface use-soon / running-low reminders (#6)
@@ -2703,30 +2715,40 @@ function addPantryStock(name,deltaAmt,deltaUnit,cat){
 }
 // called when a shopping item is checked/unchecked
 function handleRestock(item){
+  delete item.pantryDue;
   if(!state.autoRestock) return;
   const u=item.unit||'each';
   if(item.checked && !item.restocked){ addPantryStock(item.name,item.qty||1,u,item.cat); item.restocked=true; }
   else if(!item.checked && item.restocked){ addPantryStock(item.name,-(item.qty||1),u,item.cat); item.restocked=false; }
 }
-/* Our Week can tick a whole shop off at once. It writes checked:true plus an
-   explicit restocked:false and deliberately touches nothing else — the pantry
-   rules live here, not there — so this catch-up pass finishes the job exactly
-   as a tap in this app would. Only an explicit `false` qualifies: items ticked
-   before any of this existed carry no flag at all and are left alone, so
-   turning this on can't flood the pantry with old shops. If two phones both
-   run it at once they compute the same result and the per-item updatedAt
-   merge keeps one copy, so the stock lands once. */
+/* Our Week can tick a whole shop off at once (and undo it). It flips `checked`
+   and leaves `pantryDue:true` on each item; the pantry rules live here, so this
+   finishes the job exactly as a tap in this app would. With auto restock off
+   the flag is simply cleared, so switching it on later can't add an old shop. */
+const pantryOwed = s => s.shopping.some(i=>i.pantryDue);
 function sweepRestock(){
-  if(!state.autoRestock) return 0;
   let n=0;
-  live(state.shopping).forEach(i=>{
-    if(i.checked && i.restocked===false){
-      addPantryStock(i.name, i.qty||1, i.unit||'each', i.cat);
-      i.restocked=true; touch(i); n++;
-    }
+  state.shopping.forEach(i=>{
+    if(!i.pantryDue) return;
+    handleRestock(i);                   // also clears the flag
+    // not touch(): a bought item since cleared from the cart must stay cleared
+    i.updatedAt=Math.max(now(),(i.updatedAt||0)+1); n++;
   });
   return n;
 }
+/* Settled in a transaction against the shared copy, never against this phone's:
+   with the Kitchen open on two phones the second one finds nothing left to do,
+   so the stock lands once. If it can't reach the server the flag stays put and
+   the next sync (or coming back online) tries again. */
+let settling=false;
+async function settlePantry(){
+  if(settling || DB.mode!=='cloud' || !pantryOwed(state)) return;
+  settling=true;
+  try{ await DB.update(sweepRestock); }
+  catch(e){ console.error('pantry catch-up will retry',e); }
+  finally{ settling=false; }
+}
+window.addEventListener('online',settlePantry);
 // total pantry amount of `name` expressed in `unit` (only counting comparable units); null if none comparable
 function pantryAmountFor(name,unit){
   let total=0, any=false;
@@ -3389,7 +3411,8 @@ document.addEventListener('click',e=>{
   if(act==='pickstore'){ applyStore(btn.dataset.store); return; }
   if(act==='forgetdef'){ const d=state.itemDefaults&&state.itemDefaults[btn.dataset.name]; if(d) tomb(d); commit(); renderItemDefaults(); toast('Forgotten'); return; }
   if(act==='clear-checked'){
-    const ids=live(state.shopping).filter(i=>i.checked).map(i=>i.id);
+    const f=storeFocus && storeFocus.toLowerCase();   // showing one store? clear only what's on screen
+    const ids=live(state.shopping).filter(i=>i.checked && (!f || String(i.store||'').trim().toLowerCase()===f)).map(i=>i.id);
     ids.forEach(id=>{ const it=state.shopping.find(x=>x.id===id); if(it) tomb(it); }); commit();
     toast('Cart cleared', ids.length?{undo:()=>{ ids.forEach(id=>{ const it=state.shopping.find(x=>x.id===id); if(it) touch(it); }); commit(); }}:undefined);
     return;
