@@ -7,8 +7,12 @@
  * (HOUSEHOLD_CODES, comma-separated). Free: no server to run, no card.
  * Full setup in REMINDERS-SETUP.md.
  *
- * All the date logic lives in the pure `dueReminders()` function so it can be
- * unit-tested offline (node test.js) with no network.
+ * GitHub starts "every 15 minutes" jobs hours apart, so a run can't rely on the
+ * next one being on time. If a reminder is coming up in the next few hours, the
+ * run stays up and sends it on the minute; if nothing is coming up it ends.
+ *
+ * All the date logic lives in the pure `dueReminders()` / `nextFireMs()`
+ * functions so it can be unit-tested offline (node test.js) with no network.
  */
 const webpush = require("web-push");
 
@@ -28,6 +32,8 @@ const CFG = {
   apptMorningHour: Number(process.env.APPT_MORNING_HOUR || 8),
   apptDayBeforeHour: Number(process.env.APPT_DAYBEFORE_HOUR || 18),
   maxAgeMin: Number(process.env.MAX_AGE_MIN || 180),         // don't fire reminders older than this (missed runs)
+  maxWaitMin: Number(process.env.MAX_WAIT_MIN || 0),         // stay up this long for upcoming reminders (0 = check once and exit)
+  refreshMin: Number(process.env.REFRESH_MIN || 30),         // while waiting, re-read the plan at least this often
 };
 
 /* ------------------------- timezone helpers ------------------------ */
@@ -83,10 +89,18 @@ function householdTz(items, fallback) {
 // returns every reminder whose fire-time is in the window [now-maxAge, now];
 // the caller filters out ones already sent. Pure — no network, no clock reads.
 function dueReminders(now, items, cfg) {
+  return remindersWhere(now, items, cfg, (fireMs) => fireMs <= now && (now - fireMs) < cfg.maxAgeMin * 60000);
+}
+// The earliest reminder still to come before untilMs (epoch ms), or null.
+// Only looks as far as tomorrow's shifts and appointments, so keep it to hours.
+function nextFireMs(now, items, cfg, untilMs) {
+  const ahead = remindersWhere(now, items, cfg, (fireMs) => fireMs > now && fireMs <= untilMs);
+  return ahead.length ? Math.min(...ahead.map((r) => r.fireMs)) : null;
+}
+function remindersWhere(now, items, cfg, within) {
   const tz = householdTz(items, cfg.tz);
   const names = memberNames(items);
   const out = [];
-  const within = (fireMs) => fireMs <= now && (now - fireMs) < cfg.maxAgeMin * 60000;
   const has = (id) => items.some((t) => t._id === id || t.id === id);
   const skipKey = (shiftId, iso) => "shiftskip:" + shiftId + ":" + mondayISO(iso);
   const adoneKey = (apptId, iso) => "adone:" + apptId + ":" + mondayISO(iso);
@@ -112,7 +126,7 @@ function dueReminders(now, items, cfg) {
           // shifts saved before people-lists carried no owner — they were
           // always the original household's second slot ("lindsay")
           const owner = names[t.who || "lindsay"];
-          out.push({ key, title: (owner ? owner + "'s shift" : "Work shift") + label, body: "Starts at " + fmt12(t.start) + " — heads up." });
+          out.push({ key, fireMs, title: (owner ? owner + "'s shift" : "Work shift") + label, body: "Starts at " + fmt12(t.start) + " — heads up." });
         }
       }
     }
@@ -127,12 +141,12 @@ function dueReminders(now, items, cfg) {
         if (t.remind === "morning") {
           const fireMs = wallToMs(+D.slice(0, 4), +D.slice(5, 7), +D.slice(8, 10), cfg.apptMorningHour, 0, tz);
           const key = "appt:" + (t._id || t.id) + ":" + D + ":morning";
-          if (within(fireMs)) out.push({ key, title: "Today: " + (t.title || "Appointment"), body: who + timeStr + "." });
+          if (within(fireMs)) out.push({ key, fireMs, title: "Today: " + (t.title || "Appointment"), body: who + timeStr + "." });
         } else if (t.remind === "dayBefore") {
           const day = addDaysISO(D, -1);
           const fireMs = wallToMs(+day.slice(0, 4), +day.slice(5, 7), +day.slice(8, 10), cfg.apptDayBeforeHour, 0, tz);
           const key = "appt:" + (t._id || t.id) + ":" + D + ":dayBefore";
-          if (within(fireMs)) out.push({ key, title: "Tomorrow: " + (t.title || "Appointment"), body: who + timeStr + "." });
+          if (within(fireMs)) out.push({ key, fireMs, title: "Tomorrow: " + (t.title || "Appointment"), body: who + timeStr + "." });
         }
       }
     }
@@ -185,17 +199,20 @@ async function markSent(hh, key, whenMs) {
 }
 
 /* ------------------------------ main ------------------------------ */
-async function runHousehold(hh, label) {
+// Sends whatever is due, then returns when this household next needs a look
+// (epoch ms), or null if nothing is coming up before untilMs.
+// alreadySent remembers this run's sends, so a failed markSent can't repeat one.
+async function runHousehold(hh, label, untilMs, alreadySent) {
   const now = Date.now();
   const [items, subs, sentDocs] = await Promise.all([listCollection(hh, "items"), listCollection(hh, "push"), listCollection(hh, "sent")]);
   const sentIds = new Set(sentDocs.map((d) => d._id));   // ids are the sanitised reminder keys
-  const isSent = (key) => sentIds.has(key.replace(/[^A-Za-z0-9_.-]/g, "_"));
+  const isSent = (key) => alreadySent.has(key) || sentIds.has(key.replace(/[^A-Za-z0-9_.-]/g, "_"));
 
   const due = dueReminders(now, items, CFG);
   const fresh = due.filter((r) => !isSent(r.key));
 
   console.log(`[${label}] ${items.length} items, ${subs.length} subscriptions, ${due.length} due, ${fresh.length} to send`);
-  if (!subs.length) { console.log(`[${label}] No phones subscribed yet — nothing to send.`); return; }
+  if (!subs.length) { console.log(`[${label}] No phones subscribed yet — nothing to send.`); return null; }
 
   for (const r of fresh) {
     const payload = JSON.stringify({ title: r.title, body: r.body, tag: r.key, url: "./" });
@@ -210,9 +227,11 @@ async function runHousehold(hh, label) {
         } else console.error(`[${label}] push failed:`, e.statusCode || e.message);
       }
     }
+    alreadySent.add(r.key);
     await markSent(hh, r.key, now);
     console.log(`[${label}] sent "${r.title}" to ${ok}/${subs.length} phones`);
   }
+  return nextFireMs(now, items, CFG, untilMs);
 }
 async function main() {
   const missing = ["projectId", "apiKey", "vapidPublic", "vapidPrivate"].filter((k) => !CFG[k]);
@@ -220,16 +239,32 @@ async function main() {
   if (missing.length) { console.error("Missing config:", missing.join(", ")); process.exit(1); }
   webpush.setVapidDetails(CFG.vapidSubject, CFG.vapidPublic, CFG.vapidPrivate);
 
-  // Each family gets its own run; one family's hiccup never blocks another's
+  // Each family gets its own check; one family's hiccup never blocks another's
   // reminders. Codes stay out of the logs — households are numbered instead.
-  let failed = 0;
-  for (let i = 0; i < CFG.households.length; i++) {
-    const label = `household ${i + 1}/${CFG.households.length}`;
-    try { await runHousehold(CFG.households[i], label); }
-    catch (e) { failed++; console.error(`[${label}]`, e.message || e); }
+  const untilMs = Date.now() + CFG.maxWaitMin * 60000;
+  const sent = CFG.households.map(() => new Set());
+  const failed = new Set();
+  for (;;) {
+    let next = null;
+    for (let i = 0; i < CFG.households.length; i++) {
+      const label = `household ${i + 1}/${CFG.households.length}`;
+      let at;
+      try { at = await runHousehold(CFG.households[i], label, untilMs, sent[i]); failed.delete(i); }
+      catch (e) {
+        console.error(`[${label}]`, e.message || e);
+        failed.add(i);
+        at = Date.now() + 5 * 60000;   // likely a blip — try again shortly
+      }
+      if (at != null && (next == null || at < next)) next = at;
+    }
+    if (next == null || next > untilMs) break;
+    // wake for the next reminder, or sooner to pick up edits to the plan
+    const wake = Math.min(next + 1000, Date.now() + CFG.refreshMin * 60000);
+    console.log(`Next check at ${new Date(wake).toISOString()}`);
+    await new Promise((r) => setTimeout(r, Math.max(1000, wake - Date.now())));
   }
-  if (failed) process.exit(1);   // red run = something needs a look
+  if (failed.size) process.exit(1);   // red run = something needs a look
 }
 
 if (require.main === module) main().catch((e) => { console.error(e); process.exit(1); });
-module.exports = { dueReminders, memberNames, householdTz, wallToMs, localDateStr, weekdayMon0, mondayISO, fmt12 };
+module.exports = { dueReminders, nextFireMs, memberNames, householdTz, wallToMs, localDateStr, weekdayMon0, mondayISO, fmt12 };
