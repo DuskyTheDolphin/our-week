@@ -24,7 +24,7 @@ reminders, and the AI scanner are all tied to it.
 
 ## Getting set up (2 minutes per phone)
 
-1. Open **https://budgeman101.github.io/our-week/** on your phone.
+1. Open **https://duskythedolphin.github.io/our-week/** on your phone.
 2. At the welcome card: type your family code, then the **adults sharing the
    plan** — two to start, **+ Add another adult** if you're more. Everyone
    gets their own day-card and colour, and anyone's **work shifts** can go in

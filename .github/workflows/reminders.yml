@@ -1,13 +1,14 @@
 name: Our Week reminders
 
-# Runs the free reminder sender on a schedule. GitHub Actions cron is in UTC
-# and can drift a few minutes — fine for "your shift starts soon" nudges.
+# Runs the free reminder sender on a schedule. GitHub often starts these hours
+# apart rather than every 15 minutes, so each run stays up for any reminder due
+# in the next few hours and sends it on time (see MAX_WAIT_MIN below).
 on:
   schedule:
-    - cron: "*/15 * * * *"     # every 15 minutes
+    - cron: "*/15 * * * *"     # asks for every 15 minutes; expect every few hours
   workflow_dispatch: {}         # also gives you a manual "Run workflow" button for testing
 
-# Only one run at a time; a slow run won't pile up on the next.
+# Only one run at a time; the next one starts when a waiting run ends.
 concurrency:
   group: reminders
   cancel-in-progress: false
@@ -15,11 +16,22 @@ concurrency:
 jobs:
   send:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
+    permissions:
+      contents: read
+      actions: write      # only for the "Stay switched on" step
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      # GitHub switches schedules off after 60 days without a push. Re-enabling
+      # the workflow from inside each run restarts that clock.
+      - name: Stay switched on
+        continue-on-error: true
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/reminders.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
       - name: Install
         working-directory: reminders
         run: npm install --omit=dev --no-audit --no-fund
@@ -37,5 +49,6 @@ jobs:
           VAPID_PUBLIC_KEY:    ${{ secrets.VAPID_PUBLIC_KEY }}
           VAPID_PRIVATE_KEY:   ${{ secrets.VAPID_PRIVATE_KEY }}
           VAPID_SUBJECT:       ${{ secrets.VAPID_SUBJECT }}
+          MAX_WAIT_MIN:        "340"
           # Optional tuning (defaults shown): SHIFT_LEAD_MIN=60, APPT_MORNING_HOUR=8,
-          # APPT_DAYBEFORE_HOUR=18, MAX_AGE_MIN=180
+          # APPT_DAYBEFORE_HOUR=18, MAX_AGE_MIN=180, REFRESH_MIN=30

@@ -2,7 +2,7 @@
 
 This makes **Our Week** actually buzz your phones — "Lindsay's shift starts at
 5:30," "Dentist today" — even when the app is closed. It's free: no server bill,
-no credit card. A tiny job runs on **GitHub Actions** (free) every 15 minutes,
+no credit card. A tiny job runs on **GitHub Actions** (free) through the day,
 checks what's coming up, and pushes a notification to any phone that turned
 reminders on.
 
@@ -49,7 +49,10 @@ change needed.
 ## Step 3 — Let it run
 
 Push the repo. GitHub Actions picks up `.github/workflows/reminders.yml` and runs
-the sender **every 15 minutes** automatically. To test right now without waiting:
+the sender automatically. GitHub starts it every few hours; when a reminder is
+coming up, the run waits and sends it on time, so a run that shows as "in
+progress" for hours is normal. A shift or appointment added at the last minute
+can be missed or late if no run is up. To test right now without waiting:
 repo → **Actions → "Our Week reminders" → Run workflow**. Then add a shift or an
 appointment for a few minutes out and watch the phone.
 
@@ -79,8 +82,9 @@ than arriving late.
 - **The Action failed** → open the run in the Actions tab; the log says which
   secret is missing or wrong.
 - **Wrong time** → check the `TIMEZONE` secret matches where you live.
-- **Reminders stopped after ~60 days** → GitHub disables schedules on inactive
-  repos; just push any small change (or hit *Run workflow*) to wake it.
+- **Reminders stopped altogether** → GitHub disables schedules on repos with no
+  pushes for 60 days. Each run now resets that clock, but if it ever happens:
+  **Actions → "Our Week reminders" → Enable workflow**.
 
 ## Files
 
@@ -90,4 +94,4 @@ than arriving late.
 | `reminders/test.js`   | Offline tests for the timing logic (`npm test`). |
 | `reminders/package.json` | Its one dependency (`web-push`). |
 | `reminders/secrets.local.txt` | Your keys (git-ignored — never committed). |
-| `.github/workflows/reminders.yml` | Runs the sender every 15 min, free. |
+| `.github/workflows/reminders.yml` | Runs the sender on a schedule, free. |

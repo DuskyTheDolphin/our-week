@@ -1,5 +1,5 @@
 /* Offline unit tests for the reminder due-logic. Run:  node test.js  */
-const { dueReminders, wallToMs } = require("./sender.js");
+const { dueReminders, nextFireMs, wallToMs } = require("./sender.js");
 
 const cfg = { tz: "America/Edmonton", shiftLeadMin: 60, apptMorningHour: 8, apptDayBeforeHour: 18, maxAgeMin: 180 };
 let pass = 0, fail = 0;
@@ -51,6 +51,17 @@ const at13Tor = (h, mi) => wallToMs(2026, 7, 13, h, mi, "America/Toronto");
 ok("household tz overrides the workflow tz", dueReminders(at13Tor(16, 35), [tzTor, shift], cfg).length === 1);
 ok("…and the same instant is NOT due on the fallback clock", !dueReminders(at13Tor(16, 35), [shift], cfg).length);
 ok("a junk tz value falls back safely",      dueReminders(at13(16, 35), [{ _id: "meta:tz", kind: "tz", tz: "Not/AZone" }, shift], cfg).length === 1);
+
+/* --- looking ahead: a run waits for what's coming up, and only that --- */
+const H = 3600000;
+const ahead = (t, items, h) => nextFireMs(t, items, cfg, t + h * H);
+ok("next fire is an hour before the shift",     ahead(at13(12, 0), [shift], 5) === at13(16, 30));
+ok("nothing to wait for beyond the window",     ahead(at13(10, 0), [shift], 5) === null);
+ok("a reminder already due isn't upcoming",     ahead(at13(16, 30), [shift], 5) === null);
+ok("the wake-up moment itself counts as due",   dueReminders(at13(16, 30), [shift], cfg).length === 1);
+ok("the earliest of several wins",              ahead(at13(6, 0), [shift, appt], 12) === at13(8, 0));
+ok("a skipped week isn't waited for",           ahead(at13(12, 0), [rep, skip], 5) === null);
+ok("looking ahead crosses midnight",            ahead(on(2026, 7, 12)(23, 0), [{ ...shift, start: "05:00" }], 5.5) === at13(4, 0));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
