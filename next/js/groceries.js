@@ -74,5 +74,21 @@ function look(table, name){
     for(const w of singulars(phrase)) if(Object.hasOwn(table, w)) return table[w];
   return null;
 }
+/* a food by its whole name: "green onions" yes, "wash the apples" no */
+export const isFood = name => { const n = String(name||"").trim().toLowerCase(); return [COMMON_AISLES, VEG_DAYS].some(t => singulars(n).some(w => Object.hasOwn(t, w))); };
 export const guessAisle = name => look(COMMON_AISLES, name);
 export const keepsFor = name => look(VEG_DAYS, name);
+
+/* "500 g beef", "2 tortillas" or "1 1/2 cups flour" as { name, qty, unit }. qty is
+   null when no amount was written, and unit when it isn't one the kitchen uses. */
+const UNIT_WORDS = { gram:"g", grams:"g", kilo:"kg", kilos:"kg", l:"L", litre:"L", litres:"L", liter:"L", liters:"L", piece:"pieces", pcs:"pieces", packs:"pack", package:"pack", packages:"pack",
+  bags:"bag", boxes:"box", cans:"can", tin:"can", tins:"can", bottles:"bottle", bunches:"bunch" };
+export function readAmount(line){
+  const text = String(line||"").trim(), m = /^(\d+\s+\d+\/\d+|\d+\/\d+|\d*\.?\d+)\s*(.*)$/.exec(text);
+  if(!m || !m[2]) return { name:text, qty:null, unit:null };
+  const qty = m[1].split(/\s+/).reduce((n, part) => { const [a, b] = part.split("/").map(Number); return n+(b ? a/b : a); }, 0);
+  const [, word, rest] = /^([a-z]+)\.?\s+(?:of\s+)?(.+)$/i.exec(m[2]) || [], unit = word && (UNITS[word] ? word : UNIT_WORDS[word.toLowerCase()] || (UNITS[word.toLowerCase()] && word.toLowerCase()));
+  if(!Number.isFinite(qty) || qty<=0) return { name:text, qty:null, unit:null };
+  return unit ? { name:rest, qty:round3(qty), unit } : { name:m[2], qty:round3(qty), unit:null };
+}
+export const writeAmount = g => [g.qty==null || g.qty==="" ? "" : +round3(parseFloat(g.qty)||1), g.unit && g.unit!=="each" ? g.unit : "", g.name].filter(x => x!=="").join(" ");

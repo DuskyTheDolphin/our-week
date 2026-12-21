@@ -101,6 +101,7 @@ export function makePlan(items){
     dated: mine.filter(s => !s.repeat && s.date>=todayISO()).sort((a,b) => a.date.localeCompare(b.date) || byStart(a,b)) }; };
   const apptsOn = iso => ofKind("appt").filter(a => occursOn(a, iso))
     .sort((a,b) => (a.time||"99:99").localeCompare(b.time||"99:99"));
+  const comingUp = (from, days=14) => Array.from({ length:days }, (_,i) => addDays(from, i+1)).flatMap(iso => apptsOn(iso).filter(a => !a.repeat && !apptDone(a, iso)).map(appt => ({ iso, appt })));
   const apptDone = (a, iso) => a.repeat ? doneThisWeek("adone", a.id, iso) : !!a.done;
 
   /* ---- what a day is like for one person ---- */
@@ -210,7 +211,7 @@ export function makePlan(items){
     return { am:p.am||"", pm:p.pm||"", box:boxesForWeek(mondayOf(iso))[weekdayOf(iso)] || null };
   };
 
-  return { items, get, members, member, original, everyone, whoOf, nameOf, shiftWho, shiftsOn, skipped, skippedOn, shiftsOf, apptsOn, apptDone, dayFor, spareTime,
+  return { items, get, members, member, original, everyone, whoOf, nameOf, shiftWho, shiftsOn, skipped, skippedOn, shiftsOf, apptsOn, apptDone, comingUp, dayFor, spareTime,
     dayNote, careFor, templates, ticked, todoDone, todosOn, list, projects, steps, stepDay, stepsOn, stepWho, autoPlanned, unplanned, rules,
     notes, seenBy, unread, childName, toyBoxes, boxesForWeek, childDay };
 }

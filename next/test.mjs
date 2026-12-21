@@ -146,6 +146,10 @@ for(const kind of ["couple","large"]){
     plan.members.forEach(m => days.forEach(d => assert.equal(edits.usualStart(plan, m.id, d), ask(items, d, "ben", `defaultShiftStart(selDay,"${m.id}")`))));
   });
 }
+test("planning a project leaves breathing room", () => {
+  const steps = Array.from({ length:5 }, (_,i) => ({ id:"pstep:"+i, kind:"pstep", projectId:"p", text:"S", who:"ben", order:i })), plan = makePlan(edits.applySteps({}, steps.map(put => ({ put }))));
+  assert.deepEqual(edits.planProject(plan, "p").map(s => s.fields.schedISO), [0,0,1,1,2].map(n => addDays(todayISO(), n)));
+});
 test("someone leaving: their jobs are shared and their shifts go", () => {
   const items = household("large"), plan = makePlan(items);
   const next = makePlan(edits.applySteps(items, edits.savePeople(plan, plan.members.filter(m => m.id!=="p4"))));
@@ -312,6 +316,11 @@ test("two phones: both sets of offline changes survive, in either order", () => 
     const out = order.reduce((d,c) => merge(d, c), base), names = out.shopping.map(i => i.name);
     assert.ok(names.includes("Apples") && names.includes("Pears") && out.stores.includes("Aldi") && out.prefs==="no nuts" && out.meals[todayISO()].some(m => m.name==="Stew") && out.pantry.some(p => p.name==="Oats"));
     assert.equal(out.shopping.length, base.shopping.length+2);
+  }
+  /* something changed here long ago never replaces what the other phone did since */
+  const item = base.pantry.find(p => !p.deleted); if(item){
+    const old = { ...item, qty:99, updatedAt:(item.updatedAt||0)-1 }, late = { ...changesBetween(base, base), pantry:[old] };
+    assert.equal(merge(base, late).pantry.find(p => p.id===item.id).qty, item.qty);
   }
   assert.deepEqual(plain(merge(base, addChanges(a, b))), plain(merge(merge(base, a), b)));
   const s = normalize(structuredClone(merge(base, b))), before = normalize(structuredClone(base));

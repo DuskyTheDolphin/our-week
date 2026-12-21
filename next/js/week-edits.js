@@ -70,8 +70,6 @@ export const saveShift = (plan, id, f) => save(id, { label:f.text||"", who:f.who
 /* routines and cleaning: sec is morning, night, each or clean; scope is "daily" or a weekday */
 export const saveRoutine = (plan, id, f) => save(id, { text:f.text, who:f.who, ...(id ? {} : { sec:f.sec, scope:f.scope, order:nextOrder(plan.templates(f.sec, f.scope)) }) },
   { id:newId("u"), kind:"tpl", check:true });
-export const saveCare = (plan, id, f) => save(id, { text:f.text, ...(id ? {} : { mid:f.mid, scope:f.scope, order:nextOrder(plan.templates("care", f.scope)) }) },
-  { id:newId("u"), kind:"tpl", sec:"care", check:false, icon:"i-paw" });
 /* the wording picks who until someone chooses by hand */
 export function saveProject(plan, id, f){
   const was = plan.items[id]||{ who:"both" }, byHand = was.whoManual || f.who!==was.who;
@@ -95,6 +93,12 @@ export function saveDayLine(plan, mid, iso, field, text){
   const id = field==="furniture" ? "info:"+day+":furniture"+(second ? "" : ":"+mid) : second ? "info:"+day+":headline" : "info:"+day+":note:"+mid;
   if((plan.get(id)||{ text:"" }).text===text) return [];
   return [{ put:{ ...plan.items[id], id, kind:"info", weekday:day, field:field==="note" && second ? "headline" : field, mid:second ? null : mid, text, _gone:false } }];
+}
+/* the things someone does every week on that day, one per line */
+export function saveCareLines(plan, mid, iso, text){
+  const was = plan.careFor(mid, iso), now = String(text||"").split("\n").map(s => s.trim()).filter(Boolean), day = weekdayOf(iso), order = nextOrder(plan.templates("care", day));
+  return [...now.flatMap((line, i) => !was[i] ? [{ put:{ id:newId("u"), kind:"tpl", sec:"care", scope:day, mid, check:false, icon:"i-paw", text:line, order:order+i } }]
+    : was[i].text===line ? [] : [{ edit:was[i].id, fields:{ text:line } }]), ...was.slice(now.length).map(remove)];
 }
 export function saveRules(plan, mid, f){
   const doc = { ...plan.rules(mid), id:"rules:"+mid, kind:"rules", mid, rowLabel:cleanName(f.rowLabel) };

@@ -5,7 +5,7 @@
  * only marks an item, so changes from two phones can be combined. The rules
  * are carried over from ../../kitchen/index.html. */
 import { addDays, isoOf, todayISO } from "./dates.js";
-import { PACKS, SLOTS, UNITS, convert, guessAisle, keepsFor, measured, round3 } from "./groceries.js";
+import { PACKS, SLOTS, UNITS, convert, guessAisle, keepsFor, measured, readAmount, round3 } from "./groceries.js";
 import { makeKitchen } from "./kitchen.js";
 
 const DAY = 864e5;
@@ -85,14 +85,16 @@ export function editKitchen(state){
     }
     return { name:raw };
   }
-  /* one spoken or typed line, which may hold several things */
-  function addLine(text, qty=1){
+  /* one spoken or typed line, which may hold several things: "2 milk, 500 g beef and
+     potatoes in costco". A store picked on screen (at) is the default. */
+  function addLine(text, times=1, at){
     return String(text||"").replace(/\s+and\s+/gi, ", ").split(",").map(s => s.trim()).filter(Boolean).map(raw => {
-      const { name, store, cat } = spokenPlace(raw), d = memory(name)||{};
-      const to = { store:store || d.store || "", cat:cat || d.cat || guessAisle(name) || "other", unit:d.unit||"each" };
+      const said = memory(raw) ? { name:raw, qty:null, unit:null } : readAmount(raw), { name, store, cat } = spokenPlace(said.name), d = memory(name)||{};
+      const to = { store:store || at || d.store || "", cat:cat || d.cat || guessAisle(name) || "other", unit:d.unit||"each" };
       if(store||cat) remember(name, to);
-      const i = add(name, to);
-      if(i && qty>1) i.qty = round3(i.qty*qty);
+      if(said.unit) return toList(name, said.qty, to.cat, to.store, said.unit);
+      let i = null;
+      for(let n=0; n<Math.min(99, Math.max(1, Math.round((said.qty||1)*times))); n++) i = add(name, to);
       return i;
     }).filter(Boolean);
   }
