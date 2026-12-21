@@ -370,6 +370,9 @@ let selDay = todayMonIndex();
 let welcomeId = "";                    // welcome card: index of the tapped "this phone is" name
 let rolodexMid = null;                 // which person's day-card is in view (sticks across re-renders)
 let db = null, colRef = null, unsub = null, inboxUnsub = null, fbStarted = false;
+/* Our Kitchen's whole state lives in the households/<code> doc we sit under.
+   We read it (never seed it) so the shopping list can surface here as errands. */
+let kitchen = null, kitchenUnsub = null;
 let undoTimer = null, lastDeleted = null;
 let editingId = null, edWho = "both", edWhoStart = "both", edIcon = "i-paw", splitMode = false, editingFresh = false;
 
@@ -435,6 +438,8 @@ function drop(id){
 function connect(){
   if(unsub){ try{ unsub(); }catch(e){} unsub=null; }
   if(inboxUnsub){ try{ inboxUnsub(); }catch(e){} inboxUnsub=null; }
+  if(kitchenUnsub){ try{ kitchenUnsub(); }catch(e){} kitchenUnsub=null; }
+  kitchen=null;
   colRef=null;
   loadLocal(); runSeeders(); render();
   if(CONFIGURED && household && typeof firebase!=="undefined"){
@@ -446,6 +451,12 @@ function connect(){
         const next={}; snap.forEach(doc=> next[doc.id]=doc.data());
         items=next; runSeeders(); saveLocal(); render(); setStatus(true);
       }, ()=> setStatus(false));
+      /* the Kitchen doc is one document, not a collection — a single
+         listener, and a missing doc just means no shopping list yet */
+      kitchenUnsub = db.collection("households").doc(household).onSnapshot(snap=>{
+        kitchen = snap.exists ? (snap.data()||null) : null;
+        if(view==="list") render();
+      }, ()=>{});
       drainInbox();
     }catch(e){ setStatus(false); }
   } else { setStatus(false); }
@@ -1855,23 +1866,88 @@ function renderWeek(){
   wireWeek();
 }
 
+/* ---- Our Kitchen's shopping list, as errands ---------------------
+   One row per store, never one row per item: a grocery run is a single
+   errand here ("Costco — 12 items"), and the Kitchen stays the place
+   that says what's actually in the basket. These rows are DERIVED on
+   every render — they are never written into items/, so they can't go
+   stale, can't be reordered into nonsense, and never land in a backup. */
+function shopRuns(){
+  const list = (kitchen && Array.isArray(kitchen.shopping)) ? kitchen.shopping : [];
+  const by = new Map();
+  list.forEach(i=>{
+    if(!i || i.deleted || i.checked || !i.name) return;
+    const store = String(i.store||"").trim();
+    const key = store.toLowerCase();
+    if(!by.has(key)) by.set(key, { key, store, items:[] });
+    by.get(key).items.push(i);
+  });
+  // named stores first, the no-store pile last
+  return [...by.values()].sort((a,b)=>
+    (a.store?0:1)-(b.store?0:1) || a.store.localeCompare(b.store));
+}
+function shopRunLabel(r){
+  const n=r.items.length;
+  return (r.store || "Shopping list")+" — "+n+" item"+(n===1?"":"s");
+}
+function shopRunRow(r){
+  return `<li><div class="item both" data-id="shoprun:${esc(r.key)}" data-store="${esc(r.key)}">
+    <div class="box" data-act="shopcheck"><svg><use href="#i-check"/></svg></div>
+    <div class="lab"><span class="txt" data-act="shopopen">${esc(shopRunLabel(r))}</span><span class="sub">from Our Kitchen</span></div>
+    <button class="who both" data-act="shopopen">${whoLabel("both")}</button>
+  </div></li>`;
+}
+function openKitchenAt(key){
+  const r = shopRuns().find(x=>x.key===key);
+  const store = r ? r.store : "";
+  location.href = "kitchen/" + (store ? "?store="+encodeURIComponent(store) : "");
+}
+/* Tick a whole run off. We set checked + restocked:false and nothing else:
+   the Kitchen merges per item on updatedAt, and its own catch-up pass reads
+   that explicit false as "bought, pantry still owed" and does the restock
+   with its real rules — so none of that logic gets copied over here. */
+function markShopRunBought(key){
+  if(!db || !household){ showToast("Needs sync to tick this off"); return; }
+  const ref = db.collection("households").doc(household);
+  const ts = Date.now();
+  db.runTransaction(tx=>tx.get(ref).then(snap=>{
+    if(!snap.exists) return;
+    const data = snap.data()||{};
+    const list = Array.isArray(data.shopping) ? data.shopping : [];
+    let n=0;
+    const next = list.map(i=>{
+      if(!i || i.deleted || i.checked || !i.name) return i;
+      if(String(i.store||"").trim().toLowerCase() !== key) return i;
+      n++;
+      return Object.assign({}, i, { checked:true, restocked:false, updatedAt:ts });
+    });
+    if(!n) return;
+    tx.update(ref, { shopping: next });
+  })).then(()=> showToast("Marked bought in Our Kitchen"))
+    .catch(()=> showToast("Couldn't reach Our Kitchen — try again"));
+}
+
 /* master List — the digital "Household To-Do List": who, then area */
 function renderList(){
   const all=masterTodos();
+  const runs=shopRuns();
   const groups=[["both", members().length>2?"Everyone":"Both of Us", null]]
     .concat(members().map(m=>[m.id, m.name, MEMBER_COLORS[m.color][0]]));
   const secs=groups.map(function(g){
     const w=g[0], label=g[1], col=g[2];
     const mine=all.filter(t=>normWho(t.who||"both")===w);
-    if(!mine.length) return "";
+    // shop runs are everyone's — they ride in the Everyone card's Errands
+    const myRuns = w==="both" ? runs : [];
+    if(!mine.length && !myRuns.length) return "";
     const active=mine.filter(t=>!todoDone(t));
     const done=mine.filter(t=>todoDone(t));
-    const open=active.length;
+    const open=active.length + myRuns.length;
     const byArea=AREA_ORDER.map(a=>{
       const rows=active.filter(t=>(t.area||"other")===a).sort((x,y)=>(x.order||0)-(y.order||0));
-      if(!rows.length) return "";
+      const extra = (a==="errands" && myRuns.length) ? myRuns.map(shopRunRow).join("") : "";
+      if(!rows.length && !extra) return "";
       const list=rows.map((t,i)=>todoRow(t,{reorder:rows.length>1, first:i===0, last:i===rows.length-1})).join("");
-      return `<div class="grp">${esc(AREAS[a])}</div><ul class="items">${list}</ul>`;
+      return `<div class="grp">${esc(AREAS[a])}</div><ul class="items">${extra}${list}</ul>`;
     }).join("");
     const gotit = done.length
       ? `<div class="grp gotit"><svg><use href="#i-check"/></svg>Got it · ${done.length}</div><ul class="items">${done.map(t=>todoRow(t)).join("")}</ul>`
@@ -2219,6 +2295,8 @@ if(HAS_DOM){
     }
     const row=el.closest("[data-id]"); if(!row) return;
     const id=row.dataset.id, act=el.dataset.act;
+    if(act==="shopopen"){ openKitchenAt(row.dataset.store||""); return; }
+    if(act==="shopcheck"){ markShopRunBought(row.dataset.store||""); return; }
     if(act==="todoup"){ moveMasterTodo(id,-1); return; }
     if(act==="tododown"){ moveMasterTodo(id,1); return; }
     if(act==="todocheck"){ toggleTodo(id); render(); }
@@ -3104,6 +3182,27 @@ if(!HAS_DOM){
               && careItemsFor(0,"ben").length===0;
       delete items["care:t1"]; delete items["care:t2"]; return ok;
     })());
+    // Our Kitchen's shopping list arrives as one errand per store, never per item
+    kitchen={shopping:[
+      {id:"s1",name:"Milk",store:"Costco",checked:false},
+      {id:"s2",name:"Eggs",store:"costco",checked:false},
+      {id:"s3",name:"Bread",store:"",checked:false},
+      {id:"s4",name:"Bought",store:"Costco",checked:true},
+      {id:"s5",name:"Removed",store:"Costco",deleted:true}
+    ]};
+    (function(){
+      const r=shopRuns();
+      console.log("kitchen: one run per store, bought/removed skipped:",
+        r.length===2 && r[0].items.length===2 && r[1].items.length===1);
+      console.log("kitchen: stores match case-insensitively:", r[0].key==="costco");
+      console.log("kitchen: a run reads as one errand:", shopRunLabel(r[0])==="Costco — 2 items");
+      console.log("kitchen: the no-store pile sorts last, singular:",
+        r[1].store==="" && shopRunLabel(r[1])==="Shopping list — 1 item");
+      console.log("kitchen: runs are derived, never stored as tasks:",
+        !Object.values(items).some(t=>String(t.id).startsWith("shoprun:")) && !masterTodos().some(t=>t.text==="Milk"));
+    })();
+    kitchen=null;
+    console.log("kitchen: no kitchen, no rows:", shopRuns().length===0);
     // names are cleaned so template injections stay safe
     items["meta:members"]={id:"meta:members",kind:"members",list:[
       {id:"ben",name:"<img src=x>Evil",color:0},{id:"lindsay",name:"O&K",color:1}]};
