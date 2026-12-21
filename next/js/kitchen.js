@@ -4,27 +4,15 @@
  * and answers questions about it. It never changes anything. The rules are
  * carried over from ../../kitchen/index.html. */
 import { addDays, dateOf, isoOf, todayISO } from "./dates.js";
+import { CATEGORIES, convert, measured } from "./groceries.js";
 
-const CATEGORIES = [["produce","Produce"],["dairy","Dairy & Eggs"],["meat","Meat & Seafood"],["bakery","Bakery"],
-  ["frozen","Frozen"],["pantry","Pantry"],["beverages","Beverages"],["snacks","Snacks"],["household","Household"],["other","Other"]]
-  .map(([id,name],order) => ({ id, name, order }));
-const SLOTS = { breakfast:0, lunch:1, dinner:2, snack:3 };
+const SLOT_ORDER = { breakfast:0, lunch:1, dinner:2, snack:3 };
 const USE_SOON_DAYS = 2;
-/* what each unit measures, and how many base units it holds */
-const UNITS = { g:["mass",1], kg:["mass",1000], ml:["vol",1], L:["vol",1000],
-  each:["count",1], ea:["count",1], pcs:["count",1], pieces:["count",1], dozen:["count",12] };
 
 const live = a => (Array.isArray(a) ? a : []).filter(x => x && !x.deleted);
 const same = (a,b) => String(a||"").trim().toLowerCase()===String(b||"").trim().toLowerCase();
 const byOrder = (a,b) => (a.order??1e9)-(b.order??1e9);
 
-/* an amount in another unit, or null when the two can't be compared */
-export function convert(amount, from, to){
-  from = from||"each"; to = to||"each";
-  if(from===to) return amount;
-  const a = UNITS[from], b = UNITS[to];
-  return a && b && a[0]===b[0] ? amount*a[1]/b[1] : null;
-}
 const measure = (qty, unit) => { const n = Math.round((qty||0)*100)/100; return !unit || unit==="each" ? String(n) : n+" "+unit; };
 /* "2 (8 L)" for things bought in packs, "3 bag" for the rest */
 export function amount(i){
@@ -39,7 +27,7 @@ export function makeKitchen(doc){
   const pantry = live(d.pantry), shopping = live(d.shopping);
   const categories = (() => {
     const own = live(d.categories).filter(c => c.id && typeof c.name==="string");
-    const list = own.length ? own : CATEGORIES.slice();
+    const list = own.length ? own : CATEGORIES.map(([id,name],order) => ({ id, name, order }));
     if(!list.some(c => c.id==="other")) list.push({ id:"other", name:"Other" });
     return list.sort((a,b) => ((a.id==="other")-(b.id==="other")) || (a.order||0)-(b.order||0) || a.name.localeCompare(b.name));
   })();
@@ -77,8 +65,7 @@ export function makeKitchen(doc){
     const full = Math.max(Number(i.full)||0, qty);
     if(full<=0) return false;
     const share = Number(d.autoListPct)>0 && Number(d.autoListPct)<=1 ? Number(d.autoListPct) : 0.10;
-    const weighed = /^(g|kg|ml|L)$/.test(i.unit||"each");
-    return qty <= (!weighed && full>1 ? Math.max(full*share, 1) : full*share)+1e-9;
+    return qty <= (!measured(i.unit) && full>1 ? Math.max(full*share, 1) : full*share)+1e-9;
   }
   function pantryGroups(){
     const soon = pantry.filter(i => { const n = daysLeft(i); return n!=null && n<=USE_SOON_DAYS; }).sort((a,b) => daysLeft(a)-daysLeft(b));
@@ -97,7 +84,7 @@ export function makeKitchen(doc){
   });
 
   /* ---- meals and recipes ---- */
-  const mealsOn = iso => live((d.meals||{})[iso]).sort((a,b) => (SLOTS[a.slot]??9)-(SLOTS[b.slot]??9));
+  const mealsOn = iso => live((d.meals||{})[iso]).sort((a,b) => (SLOT_ORDER[a.slot]??9)-(SLOT_ORDER[b.slot]??9));
   const week = monday => Array.from({ length:7 }, (_,i) => addDays(monday, i)).map(iso => ({ iso, meals:mealsOn(iso) }));
   const recipes = live(d.recipes).filter(r => r.name).sort((a,b) => (b.usedAt||0)-(a.usedAt||0));
   const urgency = r => Math.min(Infinity, ...(r.ingredients||[]).map(g => {
@@ -108,5 +95,5 @@ export function makeKitchen(doc){
   const canMake = () => recipes.filter(r => (r.ingredients||[]).length && !missing(r.ingredients).length)
     .sort((a,b) => { const x = urgency(a), y = urgency(b); return x===y ? 0 : x-y; });
 
-  return { shopping, pantry, stores, inCart, onList, daysLeft, isLow, pantryGroups, missing, mealsOn, week, recipes, canMake };
+  return { shopping, pantry, categories, categoryOf, aisles, urgency, stores, inCart, onList, daysLeft, isLow, pantryGroups, missing, mealsOn, week, recipes, canMake };
 }
