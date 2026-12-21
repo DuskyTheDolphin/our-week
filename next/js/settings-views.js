@@ -88,7 +88,7 @@ export function paper({ plan, kitchen, ui }){
   const part = (label, html) => html ? `<h3>${label}</h3>${html}` : "";
   const cols = days.map(iso => {
     const work = plan.shiftsOn(iso).map(s => `<p>${esc(plan.nameOf(plan.shiftWho(s)))} ${s.start ? clock(s.start)+(s.end ? " to "+clock(s.end) : "") : ""} ${esc(s.label||"")}</p>`).join("");
-    const about = plan.members.map(m => { const spare = plan.spareTime(m.id, iso), bits = [plan.dayNote(m.id, iso), spare && spare.label+": "+spare.text, ...plan.careFor(m.id, iso).map(c => c.text)].filter(Boolean); return bits.length ? `<p><b>${esc(m.name)}</b> ${esc(bits.join(". "))}</p>` : ""; }).join("");
+    const about = plan.members.map(m => { const spare = plan.spareTime(m.id, iso), bits = [plan.dayNote(m.id, iso), spare && spare.label+": "+spare.text, ...plan.careFor(m.id, iso).map(c => c.text)].filter(Boolean); return bits.length ? `<p><b>${esc(m.name)}</b> ${esc(bits.map(b => b.replace(/\.$/, "")).join(". "))}</p>` : ""; }).join("");
     const child = plan.childDay(iso), meals = kitchen.mealsOn(iso);
     const jobs = [...plan.apptsOn(iso).map(a => [(a.time ? clock(a.time)+" " : "")+(a.title||"Appointment"), a.who]), ...plan.todosOn(iso).filter(t => !plan.todoDone(t, iso)).map(t => [t.text, t.who]),
       ...plan.stepsOn(iso).filter(s => !s.done).map(s => [s.text, plan.stepWho(s)]), ...plan.templates("clean", weekdayOf(iso)).map(t => [t.text, t.who])];

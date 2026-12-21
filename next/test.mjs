@@ -128,7 +128,7 @@ for(const kind of ["couple","large"]){
   });
   test(kind+": moving, deleting, notes", () => {
     plan.list().forEach(t => [1,-1].forEach(by => change("move", edits.moveTodo(plan, t.id, by), `moveMasterTodo("${t.id}",${by})`)));
-    [...some("tpl",3), ...some("pstep"), ...some("todo"), ...some("shift")].forEach(t => change("delete "+t.id, edits.removeItem(plan, t.id), `deleteSilently("${t.id}")`));
+    [...some("tpl",3), ...some("pstep"), ...some("todo", 99), ...some("shift")].forEach(t => change("delete "+t.id, edits.removeItem(plan, t.id), `deleteSilently("${t.id}")`));
     change("note", edits.addNote("Hi", "ben"), `addNote("Hi")`);
   });
   test(kind+": importing and restoring", () => {
