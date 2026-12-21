@@ -1391,6 +1391,17 @@ function toast(msg,opts){
 let state = {shopping:[], pantry:[], meals:{}, stores:[], itemDefaults:{}, recipes:[], staples:[], categories:[], storeAisleOrder:{}, packs:{}, purchases:[], autoRestock:true, autoRestockAt:0, autoList:true, autoListPct:0.10, autoListAt:0, prefs:'', prefsAt:0, predict:true, predictLead:3, predictAt:0, notify:false, notifyLead:2, notifyAt:0};
 let activeView = 'shopping';
 let reorderMode = false;   // when on, rows show clean ↑/↓ handles for hand-ordering
+/* Arriving from Our Week's "Costco — 12 items" errand (kitchen/?store=Costco):
+   pin the list to that store until "Show all" clears it. */
+let storeFocus = (function(){ try{
+  const s=new URLSearchParams(location.search).get('store');
+  return (s && s.trim()) ? s.trim() : null;
+}catch(e){ return null; } })();
+function clearStoreFocus(){
+  storeFocus=null;
+  try{ history.replaceState(null,'',location.pathname); }catch(e){}
+  renderActive();
+}
 let weekStart = startOfWeek(new Date());
 // On first run, start on a PRIVATE random code (not a shared default) so two
 // installs never accidentally land on the same public list. The welcome card
@@ -1595,6 +1606,17 @@ const DB = {
       try{ this._set(this.ref, clean(local)); }catch(_){ saveLocal(local); }
     }
   },
+  // Run `fn` with `state` swapped for the server's current copy and write the
+  // result back atomically. `fn` returns how many things it changed.
+  async update(fn){
+    await this._tx(this._db, async tx=>{
+      const snap=await tx.get(this.ref);
+      if(!snap.exists()) return;
+      const mine=state; let fresh, n;
+      try{ state=fresh=normalize(snap.data()); n=fn(); } finally{ state=mine; }
+      if(n) tx.set(this.ref, clean(fresh));
+    });
+  },
   // Replace everything (used by "restore backup"); bypasses the per-item merge.
   async overwrite(s){
     if(this.mode==='cloud'){
@@ -1636,12 +1658,14 @@ function commit(){
 function applyRemote(data){
   state = normalize(data);
   const seeded=seedExpiry();            // stamp use-by dates on tracked veg
-  const added=sweepAutoList()+sweepPredict();   // catch items below the line / predicted to run out
+  const due=pantryOwed(state);          // a shop ticked off from Our Week still has to land in the pantry
+  const added=due?0:sweepAutoList()+sweepPredict();   // catch items below the line / predicted to run out (once the pantry is settled)
   renderActive();
   refreshStoreSelects();
   autofillPickers();
   updateBadges();
   if(added||seeded) DB.save(state);
+  if(due) settlePantry();
   if(firstLoad && DB.mode==='cloud') DB.watchInbox(handleInboxItem);  // start draining the Siri inbox
   firstLoad=false;
   runReminders();                       // surface use-soon / running-low reminders (#6)
@@ -1779,10 +1803,21 @@ function renderShopping(){
   const all=live(state.shopping);
   if(!all.length){ root.innerHTML=emptyState(bigIcon('cart'),'Your list is empty','Add what you need above — it shows up on both your phones.'); return; }
   const q=searchQ('shopping');
-  const items=q?all.filter(i=>i.name.toLowerCase().includes(q)):all;
-  if(!items.length){ root.innerHTML=emptyState(bigIcon('search'),'No matches',`Nothing on your list matches “${esc(q)}”.`); return; }
+  let items=q?all.filter(i=>i.name.toLowerCase().includes(q)):all;
+  const focusBar = storeFocus
+    ? `<div class="section-label">${esc(storeFocus)} only <button class="text-btn" data-act="clearfocus">Show all</button></div>`
+    : '';
+  if(storeFocus){
+    const f=storeFocus.toLowerCase();
+    items=items.filter(i=>String(i.store||'').trim().toLowerCase()===f);
+  }
+  if(!items.length){
+    root.innerHTML = focusBar + emptyState(bigIcon('search'),'No matches',
+      storeFocus?`Nothing left on your list for “${esc(storeFocus)}”.`:`Nothing on your list matches “${esc(q)}”.`);
+    return;
+  }
   const active=items.filter(i=>!i.checked), done=items.filter(i=>i.checked);
-  let html=reorderBar();
+  let html=focusBar+reorderBar();
   // store order: your stores, plus any extra stores found on items, then "Any store" last
   const stores=[...state.stores];
   active.forEach(i=>{ if(i.store && !stores.includes(i.store)) stores.push(i.store); });
@@ -2680,11 +2715,40 @@ function addPantryStock(name,deltaAmt,deltaUnit,cat){
 }
 // called when a shopping item is checked/unchecked
 function handleRestock(item){
+  delete item.pantryDue;
   if(!state.autoRestock) return;
   const u=item.unit||'each';
   if(item.checked && !item.restocked){ addPantryStock(item.name,item.qty||1,u,item.cat); item.restocked=true; }
   else if(!item.checked && item.restocked){ addPantryStock(item.name,-(item.qty||1),u,item.cat); item.restocked=false; }
 }
+/* Our Week can tick a whole shop off at once (and undo it). It flips `checked`
+   and leaves `pantryDue:true` on each item; the pantry rules live here, so this
+   finishes the job exactly as a tap in this app would. With auto restock off
+   the flag is simply cleared, so switching it on later can't add an old shop. */
+const pantryOwed = s => s.shopping.some(i=>i.pantryDue);
+function sweepRestock(){
+  let n=0;
+  state.shopping.forEach(i=>{
+    if(!i.pantryDue) return;
+    handleRestock(i);                   // also clears the flag
+    // not touch(): a bought item since cleared from the cart must stay cleared
+    i.updatedAt=Math.max(now(),(i.updatedAt||0)+1); n++;
+  });
+  return n;
+}
+/* Settled in a transaction against the shared copy, never against this phone's:
+   with the Kitchen open on two phones the second one finds nothing left to do,
+   so the stock lands once. If it can't reach the server the flag stays put and
+   the next sync (or coming back online) tries again. */
+let settling=false;
+async function settlePantry(){
+  if(settling || DB.mode!=='cloud' || !pantryOwed(state)) return;
+  settling=true;
+  try{ await DB.update(sweepRestock); }
+  catch(e){ console.error('pantry catch-up will retry',e); }
+  finally{ settling=false; }
+}
+window.addEventListener('online',settlePantry);
 // total pantry amount of `name` expressed in `unit` (only counting comparable units); null if none comparable
 function pantryAmountFor(name,unit){
   let total=0, any=false;
@@ -3343,10 +3407,12 @@ document.addEventListener('click',e=>{
   if(act==='cat-down'){ moveCategory(btn.dataset.cat,1); return; }
   if(act==='cat-del'){ deleteCategory(btn.dataset.cat); return; }
   if(act==='toggle-reorder'){ toggleReorder(); return; }
+  if(act==='clearfocus'){ clearStoreFocus(); return; }
   if(act==='pickstore'){ applyStore(btn.dataset.store); return; }
   if(act==='forgetdef'){ const d=state.itemDefaults&&state.itemDefaults[btn.dataset.name]; if(d) tomb(d); commit(); renderItemDefaults(); toast('Forgotten'); return; }
   if(act==='clear-checked'){
-    const ids=live(state.shopping).filter(i=>i.checked).map(i=>i.id);
+    const f=storeFocus && storeFocus.toLowerCase();   // showing one store? clear only what's on screen
+    const ids=live(state.shopping).filter(i=>i.checked && (!f || String(i.store||'').trim().toLowerCase()===f)).map(i=>i.id);
     ids.forEach(id=>{ const it=state.shopping.find(x=>x.id===id); if(it) tomb(it); }); commit();
     toast('Cart cleared', ids.length?{undo:()=>{ ids.forEach(id=>{ const it=state.shopping.find(x=>x.id===id); if(it) touch(it); }); commit(); }}:undefined);
     return;
