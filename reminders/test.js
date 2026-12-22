@@ -1,5 +1,5 @@
 /* Offline unit tests for the reminder due-logic. Run:  node test.js  */
-const { dueReminders, nextFireMs, wallToMs } = require("./sender.js");
+const { dueReminders, nextFireMs, wants, wallToMs } = require("./sender.js");
 
 const cfg = { tz: "America/Edmonton", shiftLeadMin: 60, apptMorningHour: 8, apptDayBeforeHour: 18, maxAgeMin: 180 };
 let pass = 0, fail = 0;
@@ -49,12 +49,12 @@ ok("no names anywhere → original defaults",    dueReminders(at13(16, 35), [shi
 const tzTor = { _id: "meta:tz", kind: "tz", tz: "America/Toronto" };   // 2 h ahead of Edmonton
 const at13Tor = (h, mi) => wallToMs(2026, 7, 13, h, mi, "America/Toronto");
 ok("household tz overrides the workflow tz", dueReminders(at13Tor(16, 35), [tzTor, shift], cfg).length === 1);
-ok("…and the same instant is NOT due on the fallback clock", !dueReminders(at13Tor(16, 35), [shift], cfg).length);
+ok("…and the same instant is NOT due on the fallback clock", !dueReminders(at13Tor(16, 35), [shift], cfg).some(r => r.kind === "shifts"));
 ok("a junk tz value falls back safely",      dueReminders(at13(16, 35), [{ _id: "meta:tz", kind: "tz", tz: "Not/AZone" }, shift], cfg).length === 1);
 
 /* --- looking ahead: a run waits for what's coming up, and only that --- */
 const H = 3600000;
-const ahead = (t, items, h) => nextFireMs(t, items, cfg, t + h * H);
+const ahead = (t, items, h) => nextFireMs(t, items, cfg, t + h * H, null, (r) => r.kind !== "late");
 ok("next fire is an hour before the shift",     ahead(at13(12, 0), [shift], 5) === at13(16, 30));
 ok("nothing to wait for beyond the window",     ahead(at13(10, 0), [shift], 5) === null);
 ok("a reminder already due isn't upcoming",     ahead(at13(16, 30), [shift], 5) === null);
@@ -62,6 +62,22 @@ ok("the wake-up moment itself counts as due",   dueReminders(at13(16, 30), [shif
 ok("the earliest of several wins",              ahead(at13(6, 0), [shift, appt], 12) === at13(8, 0));
 ok("a skipped week isn't waited for",           ahead(at13(12, 0), [rep, skip], 5) === null);
 ok("looking ahead crosses midnight",            ahead(on(2026, 7, 12)(23, 0), [{ ...shift, start: "05:00" }], 5.5) === at13(4, 0));
+
+/* --- what Mk 2 adds: someone working late, food dates, and each phone's choices --- */
+const kinds = (list) => list.map((r) => r.kind).join();
+ok("the others hear at noon about a late shift",  dueReminders(at13(12, 5), [mems, { ...shift, who: "ben" }], cfg).some(r => r.kind === "late" && r.who === "ben" && r.title === "Dave works late today"));
+ok("a day shift isn't late",                      !dueReminders(at13(12, 5), [{ ...shift, start: "13:00", end: "18:00" }], cfg).some(r => r.kind === "late"));
+ok("a skipped week isn't late either",            !dueReminders(at13(12, 5), [rep, skip], cfg).length);
+const food = (day, more) => ({ name: "Spinach", qty: 1, expiresAt: wallToMs(2026, 7, day, 23, 59, cfg.tz), ...more });
+const larder = (...pantry) => ({ pantry, notifyLead: 2 });
+ok("food is mentioned at 9 am, two days ahead",   dueReminders(at13(9, 5), [], cfg, larder(food(15))).map(r => r.title).join() === "Use soon: Spinach");
+ok("and again on its last day, in one message",   dueReminders(at13(9, 5), [], cfg, larder(food(13), food(15, { name: "Milk" }))).map(r => r.title + "/" + r.body).join() === "Use today: Spinach/Soon after: Milk.");
+ok("not in between, when gone, or when deleted",  !dueReminders(at13(9, 5), [], cfg, larder(food(14), food(13, { qty: 0 }), food(13, { deleted: true }))).length);
+const old = { who: "ben" }, picky = { who: "ben", prefs: { food: true, late: true } };
+const all = [{ kind: "shifts" }, { kind: "appts" }, { kind: "food" }, { kind: "late", who: "lindsay" }, { kind: "late", who: "ben" }];
+ok("phones from the current app get what they always did", kinds(all.filter(r => wants(old, r))) === "shifts,appts");
+ok("other phones get what they picked, never their own late shift", kinds(all.filter(r => wants(picky, r))) === "food,late");
+ok("nobody waits for a reminder nobody wants",    nextFireMs(at13(8, 0), [shift], cfg, at13(13, 0), null, (r) => wants(old, r)) === null);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

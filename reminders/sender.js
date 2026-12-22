@@ -1,7 +1,7 @@
 /* Our Week — reminder sender.
  *
  * Runs on a schedule (GitHub Actions cron, see .github/workflows/reminders.yml),
- * reads each household's shifts + appointments from Firestore, works out which
+ * reads each household's shifts, appointments and food dates from Firestore, works out which
  * reminders are due right now, and pushes them to every phone that turned
  * reminders on. Serves one household (HOUSEHOLD_CODE) or several
  * (HOUSEHOLD_CODES, comma-separated). Free: no server to run, no card.
@@ -31,6 +31,8 @@ const CFG = {
   shiftLeadMin: Number(process.env.SHIFT_LEAD_MIN || 60),   // remind this long before a shift starts
   apptMorningHour: Number(process.env.APPT_MORNING_HOUR || 8),
   apptDayBeforeHour: Number(process.env.APPT_DAYBEFORE_HOUR || 18),
+  foodHour: Number(process.env.FOOD_HOUR || 9),             // when to mention food that needs using up
+  lateHour: Number(process.env.LATE_HOUR || 12),            // when to tell the others that someone works late
   maxAgeMin: Number(process.env.MAX_AGE_MIN || 180),         // don't fire reminders older than this (missed runs)
   maxWaitMin: Number(process.env.MAX_WAIT_MIN || 0),         // stay up this long for upcoming reminders (0 = check once and exit)
   refreshMin: Number(process.env.REFRESH_MIN || 30),         // while waiting, re-read the plan at least this often
@@ -88,16 +90,32 @@ function householdTz(items, fallback) {
 // items: array of plain objects (kind, ...). now: epoch ms.
 // returns every reminder whose fire-time is in the window [now-maxAge, now];
 // the caller filters out ones already sent. Pure — no network, no clock reads.
-function dueReminders(now, items, cfg) {
-  return remindersWhere(now, items, cfg, (fireMs) => fireMs <= now && (now - fireMs) < cfg.maxAgeMin * 60000);
+// kitchen (optional) is the household's Kitchen document, for food dates.
+function dueReminders(now, items, cfg, kitchen) {
+  return remindersWhere(now, items, cfg, (fireMs) => fireMs <= now && (now - fireMs) < cfg.maxAgeMin * 60000, kitchen);
 }
 // The earliest reminder still to come before untilMs (epoch ms), or null.
 // Only looks as far as tomorrow's shifts and appointments, so keep it to hours.
-function nextFireMs(now, items, cfg, untilMs) {
-  const ahead = remindersWhere(now, items, cfg, (fireMs) => fireMs > now && fireMs <= untilMs);
+// wanted (optional) leaves out reminders no phone asked for.
+function nextFireMs(now, items, cfg, untilMs, kitchen, wanted = () => true) {
+  const ahead = remindersWhere(now, items, cfg, (fireMs) => fireMs > now && fireMs <= untilMs, kitchen).filter(wanted);
   return ahead.length ? Math.min(...ahead.map((r) => r.fireMs)) : null;
 }
-function remindersWhere(now, items, cfg, within) {
+// A phone picks what it hears about in Mk 2's Settings (prefs). One signed up in
+// the current app has no prefs and gets shifts and appointments, as always.
+function wants(sub, r) {
+  if (r.kind === "late" && (!sub.who || sub.who === r.who)) return false;   // the one working already knows
+  return sub.prefs ? !!sub.prefs[r.kind] : r.kind === "shifts" || r.kind === "appts";
+}
+// Works into the night: past midnight, or until 11 pm or later. With no end
+// time, a start from 2 pm counts. Same rule as the app's.
+function worksLate(s) {
+  const min = (t) => { const [h, m] = String(t).split(":").map(Number); return h * 60 + (m || 0); };
+  if (!s.end) return min(s.start) >= 14 * 60;
+  return min(s.end) <= min(s.start) || min(s.end) >= 23 * 60;
+}
+function listOf(names) { return names.length < 2 ? names.join("") : names.slice(0, -1).join(", ") + " and " + names[names.length - 1]; }
+function remindersWhere(now, items, cfg, within, kitchen) {
   const tz = householdTz(items, cfg.tz);
   const names = memberNames(items);
   const out = [];
@@ -108,6 +126,7 @@ function remindersWhere(now, items, cfg, within) {
   // candidate local dates: yesterday / today / tomorrow (covers lead times + missed runs)
   const today = localDateStr(now, tz);
   const dates = [addDaysISO(today, -1), today, addDaysISO(today, 1)];
+  const at = (D, hour) => wallToMs(+D.slice(0, 4), +D.slice(5, 7), +D.slice(8, 10), hour, 0, tz);
 
   for (const t of items) {
     if (t._gone) continue;
@@ -126,8 +145,11 @@ function remindersWhere(now, items, cfg, within) {
           // shifts saved before people-lists carried no owner — they were
           // always the original household's second slot ("lindsay")
           const owner = names[t.who || "lindsay"];
-          out.push({ key, fireMs, title: (owner ? owner + "'s shift" : "Work shift") + label, body: "Starts at " + fmt12(t.start) + " — heads up." });
+          out.push({ kind: "shifts", page: "today", key, fireMs, title: (owner ? owner + "'s shift" : "Work shift") + label, body: "Starts at " + fmt12(t.start) + " — heads up." });
         }
+        const lateMs = at(D, cfg.lateHour ?? 12);
+        if (names[t.who || "lindsay"] && worksLate(t) && within(lateMs)) out.push({ kind: "late", who: t.who || "lindsay", page: "today", key: "late:" + (t._id || t.id) + ":" + D, fireMs: lateMs,
+          title: names[t.who || "lindsay"] + " works late today", body: "From " + fmt12(t.start) + (t.end ? " to " + fmt12(t.end) : "") + ", so the evening is yours to run." });
       }
     }
 
@@ -141,15 +163,26 @@ function remindersWhere(now, items, cfg, within) {
         if (t.remind === "morning") {
           const fireMs = wallToMs(+D.slice(0, 4), +D.slice(5, 7), +D.slice(8, 10), cfg.apptMorningHour, 0, tz);
           const key = "appt:" + (t._id || t.id) + ":" + D + ":morning";
-          if (within(fireMs)) out.push({ key, fireMs, title: "Today: " + (t.title || "Appointment"), body: who + timeStr + "." });
+          if (within(fireMs)) out.push({ kind: "appts", page: "today", key, fireMs, title: "Today: " + (t.title || "Appointment"), body: who + timeStr + "." });
         } else if (t.remind === "dayBefore") {
           const day = addDaysISO(D, -1);
           const fireMs = wallToMs(+day.slice(0, 4), +day.slice(5, 7), +day.slice(8, 10), cfg.apptDayBeforeHour, 0, tz);
           const key = "appt:" + (t._id || t.id) + ":" + D + ":dayBefore";
-          if (within(fireMs)) out.push({ key, fireMs, title: "Tomorrow: " + (t.title || "Appointment"), body: who + timeStr + "." });
+          if (within(fireMs)) out.push({ kind: "appts", page: "today", key, fireMs, title: "Tomorrow: " + (t.title || "Appointment"), body: who + timeStr + "." });
         }
       }
     }
+  }
+  // one message a day about food: what reaches its lead time or its date
+  const lead = kitchen && Number(kitchen.notifyLead) > 0 ? Math.round(Number(kitchen.notifyLead)) : 2;
+  const dated = ((kitchen && kitchen.pantry) || []).filter((p) => p && !p.deleted && p.name && Number(p.expiresAt) > 0 && Number(p.qty) !== 0)
+    .map((p) => ({ name: String(p.name), day: localDateStr(Number(p.expiresAt), tz) }));
+  for (const D of dates) {
+    const last = dated.filter((p) => p.day === D).map((p) => p.name), soon = dated.filter((p) => addDaysISO(p.day, -lead) === D).map((p) => p.name);
+    const fireMs = at(D, cfg.foodHour ?? 9);
+    if (!(last.length || soon.length) || !within(fireMs)) continue;
+    out.push({ kind: "food", page: "pantry", key: "food:" + D, fireMs, title: last.length ? "Use today: " + listOf(last) : "Use soon: " + listOf(soon),
+      body: last.length && soon.length ? "Soon after: " + listOf(soon) + "." : last.length ? "Last day." : "Good for " + lead + (lead === 1 ? " more day." : " more days.") });
   }
   return out;
 }
@@ -191,6 +224,16 @@ async function listCollection(hh, coll) {
   } while (pageToken);
   return out;
 }
+// The Kitchen's half of the plan. It tidies the code it's given, so it can sit
+// under a slightly different spelling.
+async function readKitchen(hh) {
+  for (const code of new Set([hh, hh.toLowerCase()])) {
+    const res = await fetch(`${BASE()}/households/${code}?key=${CFG.apiKey}`);
+    if (res.ok) return docToObj(await res.json());
+    if (res.status !== 404) throw new Error(`Firestore kitchen read failed: ${res.status}`);
+  }
+  return null;
+}
 async function markSent(hh, key, whenMs) {
   const id = key.replace(/[^A-Za-z0-9_.-]/g, "_");
   const url = `${BASE()}/households/${hh}/sent/${id}?key=${CFG.apiKey}`;
@@ -208,16 +251,20 @@ async function runHousehold(hh, label, untilMs, alreadySent) {
   const sentIds = new Set(sentDocs.map((d) => d._id));   // ids are the sanitised reminder keys
   const isSent = (key) => alreadySent.has(key) || sentIds.has(key.replace(/[^A-Za-z0-9_.-]/g, "_"));
 
-  const due = dueReminders(now, items, CFG);
+  const wanted = (r) => subs.some((s) => wants(s, r));
+  // food dates are extra: if they can't be read, the rest still goes out
+  const kitchen = subs.some((s) => s.prefs && s.prefs.food) ? await readKitchen(hh).catch((e) => { console.error(`[${label}]`, e.message); return null; }) : null;
+  const due = dueReminders(now, items, CFG, kitchen).filter(wanted);
   const fresh = due.filter((r) => !isSent(r.key));
 
   console.log(`[${label}] ${items.length} items, ${subs.length} subscriptions, ${due.length} due, ${fresh.length} to send`);
   if (!subs.length) { console.log(`[${label}] No phones subscribed yet — nothing to send.`); return null; }
 
   for (const r of fresh) {
-    const payload = JSON.stringify({ title: r.title, body: r.body, tag: r.key, url: "./" });
+    const payload = JSON.stringify({ title: r.title, body: r.body, tag: r.key, url: "./", page: r.page });
+    const phones = subs.filter((s) => wants(s, r));
     let ok = 0;
-    for (const s of subs) {
+    for (const s of phones) {
       const sub = { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } };
       try { await webpush.sendNotification(sub, payload); ok++; }
       catch (e) {
@@ -229,9 +276,9 @@ async function runHousehold(hh, label, untilMs, alreadySent) {
     }
     alreadySent.add(r.key);
     await markSent(hh, r.key, now);
-    console.log(`[${label}] sent "${r.title}" to ${ok}/${subs.length} phones`);
+    console.log(`[${label}] sent "${r.title}" to ${ok}/${phones.length} phones`);
   }
-  return nextFireMs(now, items, CFG, untilMs);
+  return nextFireMs(now, items, CFG, untilMs, kitchen, wanted);
 }
 async function main() {
   const missing = ["projectId", "apiKey", "vapidPublic", "vapidPrivate"].filter((k) => !CFG[k]);
@@ -267,4 +314,4 @@ async function main() {
 }
 
 if (require.main === module) main().catch((e) => { console.error(e); process.exit(1); });
-module.exports = { dueReminders, nextFireMs, memberNames, householdTz, wallToMs, localDateStr, weekdayMon0, mondayISO, fmt12 };
+module.exports = { dueReminders, nextFireMs, wants, memberNames, householdTz, wallToMs, localDateStr, weekdayMon0, mondayISO, fmt12 };

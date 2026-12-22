@@ -63,6 +63,13 @@ appointment for a few minutes out and watch the phone.
 - **Appointments** — whatever you picked in the appointment's *Remind me*:
   "morning of" (sent ~8 AM) or "the day before" (sent ~6 PM). "Don't remind"
   sends nothing.
+- **In Mk 2 only**, each phone picks what it hears about in *Settings*. Two more
+  are on offer there: **food going off** (9 AM, a few days ahead and on its last
+  day) and **someone else works late** (noon, to everyone but the one working).
+  Phones signed up in the current app keep getting shifts and appointments.
+
+Turn reminders on in one app or the other on each phone, not both, or every one
+arrives twice.
 
 Each reminder is sent once (it remembers what it already sent), and a reminder
 that's more than a few hours stale (e.g. Actions was down) is skipped rather

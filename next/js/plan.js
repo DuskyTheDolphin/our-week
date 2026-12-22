@@ -1,4 +1,4 @@
-/* The Week side of the plan: people, shifts, to-dos, projects, notes, Sam.
+/* The Week side of the plan: people, shifts, to-dos, projects, notes, children.
  *
  * makePlan(items) wraps the household's items (id → doc, the same documents
  * the current app saves) and answers questions about them. It never changes
@@ -8,7 +8,7 @@ import { addDays, mondayOf, todayISO, toMin, weekdayOf } from "./dates.js";
 
 export const MAX_MEMBERS = 6;
 const COLORS = 6;
-const LONG_SHIFT_H = 8.5;            // hours of day shifts that make a heavy day
+export const LONG_SHIFT_H = 8.5;            // hours of day shifts that make a heavy day
 const EARLY_START_MIN = 8*60;        // a start before 8 am tomorrow means an early night
 /* Shifts and care jobs saved before households had people lists carry no owner.
    They have always belonged to the second person. */
@@ -22,12 +22,20 @@ export const AREAS = {
   errands:"Errands & admin", personal:"Personal", other:"Other",
 };
 
-const cleanName = s => String(s||"").replace(/[<>&]/g,"").trim().slice(0,20);
+export const cleanName = s => String(s||"").replace(/[<>&]/g,"").trim().slice(0,20);
 const byOrder = (a,b) => (a.order||0)-(b.order||0);
 const byStart = (a,b) => (a.start||"99:99").localeCompare(b.start||"99:99");
 
 function hash(s){ let h=2166136261>>>0; for(const c of String(s)){ h^=c.charCodeAt(0); h=Math.imul(h,16777619); } return h>>>0; }
 function rng(seed){ let a=seed>>>0; return () => { a=a+0x6D2B79F5|0; let t=Math.imul(a^a>>>15,1|a); t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }; }
+
+const share = p => p.steps.length ? p.done/p.steps.length : 0;
+const PROJECT_SORTS = {
+  smart:(a,b) => (a.finished-b.finished) || (a.finished ? 0 : (a.next||"9999").localeCompare(b.next||"9999")),
+  progress:(a,b) => share(a)-share(b),
+  name:(a,b) => (a.title||"Untitled").localeCompare(b.title||"Untitled", undefined, { sensitivity:"base" }),
+  recent:(a,b) => (b.ts||0)-(a.ts||0),
+};
 
 /* A night: crosses midnight or ends 11 pm or later. With no end time, a start
    from 2 pm reads as one. */
@@ -72,6 +80,8 @@ export function makePlan(items){
       { id:"lindsay", name: cleanName(names.lindsay) || "Lindsay", color:1 },
     ];
   })();
+  /* the family the app was first made for: some defaults are their habits */
+  const original = !(items["meta:names"] && items["meta:names"].noteLabel==="Notes");
   const member = id => members.find(m => m.id===id) || null;
   const everyone = members.length>2 ? "Everyone" : "Both";
   const whoOf = w => member(w) ? w : "both";       // a removed person's jobs read as shared
@@ -83,8 +93,15 @@ export function makePlan(items){
   const shiftsOn = (iso, who) => ofKind("shift")
     .filter(s => occursOn(s, iso) && !(s.repeat && doneThisWeek("shiftskip", s.id, iso)) && (!who || shiftWho(s)===who))
     .sort(byStart);
+  const skipped = (s, iso) => !!s.repeat && doneThisWeek("shiftskip", s.id, iso);
+  const skippedOn = iso => ofKind("shift").filter(s => occursOn(s, iso) && skipped(s, iso)).sort(byStart);
+  /* everything someone has coming: weekly shifts by weekday, then dated ones */
+  const shiftsOf = who => { const mine = ofKind("shift").filter(s => shiftWho(s)===who); return {
+    weekly: mine.filter(s => s.repeat).sort((a,b) => weekdayOf(a.date)-weekdayOf(b.date) || byStart(a,b)),
+    dated: mine.filter(s => !s.repeat && s.date>=todayISO()).sort((a,b) => a.date.localeCompare(b.date) || byStart(a,b)) }; };
   const apptsOn = iso => ofKind("appt").filter(a => occursOn(a, iso))
     .sort((a,b) => (a.time||"99:99").localeCompare(b.time||"99:99"));
+  const comingUp = (from, days=14) => Array.from({ length:days }, (_,i) => addDays(from, i+1)).flatMap(iso => apptsOn(iso).filter(a => !a.repeat && !apptDone(a, iso)).map(appt => ({ iso, appt })));
   const apptDone = (a, iso) => a.repeat ? doneThisWeek("adone", a.id, iso) : !!a.done;
 
   /* ---- what a day is like for one person ---- */
@@ -149,21 +166,30 @@ export function makePlan(items){
   const stepDay = s => !s.schedISO ? null : (!s.done && s.schedISO<todayISO() ? todayISO() : s.schedISO);
   const stepsOn = iso => ofKind("pstep").filter(s => stepDay(s)===iso).sort(byOrder);
   const stepWho = s => { const p = items[s.projectId]; return whoOf(s.who || (p && p.who)); };
-  function projects(){
+  function projects(sort="smart"){
     return ofKind("project").filter(p => !p.archived).sort(byOrder).map(p => {
       const all = steps(p.id), done = all.filter(s => s.done).length;
       const next = all.filter(s => !s.done && s.schedISO).map(stepDay).sort()[0] || null;
       return { ...p, steps:all, done, next, finished: all.length>0 && done===all.length };
-    }).sort((a,b) => (a.finished-b.finished)
-      || (a.finished ? 0 : (a.next||"9999").localeCompare(b.next||"9999")) || byOrder(a,b));
+    }).sort((a,b) => PROJECT_SORTS[sort](a,b) || byOrder(a,b));
   }
+
+  /* placed by Plan my week, so it can be undone */
+  const autoPlanned = () => all.filter(t => !t._gone && !t.done && t.autoPlanned && (t.kind==="pstep" ? t.schedISO : t.kind==="todo" && t.weekKey));
+  const unplanned = () => [...ofKind("pstep").filter(s => !s.done && !s.schedISO).sort(byOrder), ...list().filter(t => !t.done)];
 
   /* ---- notes ---- */
   const seenBy = n => !n.seenBy ? {} : typeof n.seenBy.who==="string" ? { [n.seenBy.who]:n.seenBy.ts||0 } : n.seenBy;
   const notes = () => ofKind("note").sort((a,b) => b.ts-a.ts);
   const unread = me => notes().filter(n => n.by!==me && !seenBy(n)[me]).length;
 
-  /* ---- Sam ---- */
+  /* ---- children ---- */
+  /* The tab's name. Families started in Mk 2 choose it; the first family's is Sam. */
+  const childName = (() => {
+    const doc = get("meta:child");
+    if(doc) return cleanName(doc.name);
+    return original ? "Sam" : ofKind("toyset").length || ofKind("samplan").length ? "Kids" : "";
+  })();
   const toyBoxes = () => ofKind("toyset").sort(byOrder);
   /* Which box comes out each day. The shuffle is worked out from the week, so
      every phone (and the current app) lands on the same answer. */
@@ -185,7 +211,7 @@ export function makePlan(items){
     return { am:p.am||"", pm:p.pm||"", box:boxesForWeek(mondayOf(iso))[weekdayOf(iso)] || null };
   };
 
-  return { members, member, everyone, whoOf, nameOf, shiftWho, shiftsOn, apptsOn, apptDone, dayFor, spareTime,
-    dayNote, careFor, templates, ticked, todoDone, todosOn, list, projects, steps, stepDay, stepsOn, stepWho,
-    notes, seenBy, unread, toyBoxes, boxesForWeek, childDay };
+  return { items, get, members, member, original, everyone, whoOf, nameOf, shiftWho, shiftsOn, skipped, skippedOn, shiftsOf, apptsOn, apptDone, comingUp, dayFor, spareTime,
+    dayNote, careFor, templates, ticked, todoDone, todosOn, list, projects, steps, stepDay, stepsOn, stepWho, autoPlanned, unplanned, rules,
+    notes, seenBy, unread, childName, toyBoxes, boxesForWeek, childDay };
 }
